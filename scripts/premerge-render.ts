@@ -2,6 +2,7 @@ import { select } from '../cli/utils';
 import { sleep } from 'ts-utils/sleep';
 import fs from 'fs/promises';
 import path from 'path';
+import { fromSnakeCase, toSnakeCase } from 'ts-utils';
 
 export default async (...args: string[]) => {
 	if (!args.includes('--force')) {
@@ -30,6 +31,7 @@ export default async (...args: string[]) => {
 		);
 		await sleep(3000);
 	}
+
 	const count = [5, 4, 3, 2, 1];
 	for (const i of count) {
 		console.clear();
@@ -75,10 +77,18 @@ export default async (...args: string[]) => {
 	console.log('Owner:', owner);
 	console.log('Repository Name:', repoName);
 	console.log('Slug:', slug);
+	if (!domain || !owner || !repoName) {
+		console.error('Failed to extract necessary information from the target repository URL.');
+		return;
+	}
 
 	let readme = await fs.readFile(path.resolve(process.cwd(), 'README.md'), 'utf-8');
 	readme = readme
 		.replaceAll('tsaxking/sveltekit-template', slug)
 		.replaceAll('/sveltekit-template', `/${repoName}`);
 	await fs.writeFile(path.resolve(process.cwd(), 'README.md'), readme);
+
+	const { default: setSchema } = await import('./supabase/sb-set-schema');
+
+	await setSchema(toSnakeCase(fromSnakeCase(repoName, '-'), '_'));
 };

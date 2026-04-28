@@ -1,4 +1,8 @@
-<script lang="ts">
+<!--
+@component
+Account profile management page at `/account/manage-profile`.
+-->
+<!-- <script lang="ts">
 	/* eslint-disable @typescript-eslint/no-explicit-any */
 	import UsernameChange from '$lib/components/account/UsernameChange.svelte';
 	import { Account } from '$lib/model/account.js';
@@ -49,7 +53,10 @@
 					type="button"
 					class="btn btn-success"
 					onclick={() => {
-						infoProxy.save('preferLocal');
+						infoProxy.save({
+							strategy: 'preferLocal',
+							createIfDeleted: false
+						});
 					}}
 				>
 					<i class="material-icons">save</i>
@@ -62,4 +69,4 @@
 			</div>
 		</div>
 	{/if}
-</div>
+</div> -->

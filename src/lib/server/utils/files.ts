@@ -1,107 +1,54 @@
-import { Readable } from 'stream';
-import Busboy from 'busboy';
+/**
+ * @fileoverview Server-side file utilities for uploads and search indexing.
+ *
+ * Includes multipart upload handling, file tree generation, search file
+ * generation, and JSON parsing helpers.
+ *
+ * @example
+ * import { FileReceiver, fileTree } from '$lib/server/utils/files';
+ * const receiver = new FileReceiver({ maxFileSize: 10_000_000, maxFiles: 5 });
+ */
 import path from 'path';
 import fs from 'fs';
-import { uuid } from './uuid';
-import { attemptAsync } from 'ts-utils/check';
+import { attemptAsync, attempt } from 'ts-utils/check';
+import { z } from 'zod';
+import { parse } from 'comment-json';
 
-const UPLOAD_DIR = path.resolve(process.cwd(), 'static/uploads');
-
-// Ensure the upload directory exists
-fs.promises.mkdir(UPLOAD_DIR, { recursive: true }).catch(() => {});
-
-interface RequestEvent {
-	request: {
-		headers: Headers;
-		body: ReadableStream<Uint8Array> | null;
-	};
-}
-
-export class FileReceiver {
-	constructor(
-		public readonly config: {
-			maxFileSize: number; // In bytes
-			maxFiles: number; // Maximum number of files allowed
-		}
-	) {}
-
-	async receive({ request }: RequestEvent) {
-		return attemptAsync(async () => {
-			if (!request.headers.get('content-type')?.startsWith('multipart/form-data')) {
-				throw new Error('Invalid content type. Expected multipart/form-data.');
-			}
-
-			if (!request.body) {
-				throw new Error('No body found in request.');
-			}
-
-			const busboy = Busboy({
-				headers: {
-					'content-type': request.headers.get('content-type') || ''
-				},
-				limits: {
-					fileSize: this.config.maxFileSize,
-					files: this.config.maxFiles
-				}
-			});
-
-			const files: { fieldName: string; filePath: string }[] = [];
-			let fileCount = 0;
-
-			return new Promise<{
-				files: { fieldName: string; filePath: string }[];
-			}>((resolve, reject) => {
-				// Adapt the ReadableStream to a Node.js Readable
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				const nodeStream = Readable.from(request.body as any);
-
-				busboy.on('file', (fieldName, file, fileInfo) => {
-					if (fileCount >= this.config.maxFiles) {
-						file.resume(); // Discard the rest of the file
-						return reject(new Error('Exceeded the maximum allowed number of files.'));
-					}
-
-					const fileName = fileInfo.filename;
-
-					const safeFileName = `${uuid()}_${fileName}`;
-					const filePath = path.join(UPLOAD_DIR, safeFileName);
-
-					const writeStream = fs.createWriteStream(filePath);
-					file.pipe(writeStream);
-
-					fileCount++;
-
-					file.on('end', () => {
-						files.push({ fieldName, filePath });
-					});
-
-					file.on('error', (err) => {
-						reject(err);
-					});
-				});
-
-				busboy.on('finish', () => {
-					resolve({ files });
-				});
-
-				busboy.on('error', (err) => {
-					reject(err);
-				});
-
-				nodeStream.pipe(busboy);
-			});
-		});
-	}
-}
-
+/**
+ * Represents a file or directory in a hierarchical tree structure
+ *
+ * @export
+ * @typedef {FileTree}
+ */
 export type FileTree = {
+	/** Base name of the file or directory */
 	name: string;
+	/** Child nodes for directories (undefined for files) */
 	children?: FileTree[];
+	/** Relative path from the root directory */
 	path: string;
+	/** Type indicator for file or directory */
 	type: 'directory' | 'file';
+	/** Absolute path to the file or directory */
 	fullPath: string;
 };
 
+/**
+ * Recursively builds a file tree structure for a given directory.
+ * Reads the directory contents and creates a hierarchical representation.
+ *
+ * @export
+ * @async
+ * @param {string} dir - Root directory path to build tree from
+ * @returns {Promise<AttemptAsync<FileTree>>} Promise resolving to the file tree structure
+ * @example
+ * ```typescript
+ * const tree = await fileTree('./src');
+ * if (tree.isOk()) {
+ *   console.log('Directory structure:', tree.value);
+ * }
+ * ```
+ */
 export const fileTree = (dir: string) => {
 	return attemptAsync<FileTree>(async () => {
 		const read = async (subDir: string): Promise<FileTree> => {
@@ -137,6 +84,24 @@ export const fileTree = (dir: string) => {
 	});
 };
 
+/**
+ * Generates a searchable file by concatenating all files in a directory tree.
+ * Creates a single file with special markers for file boundaries to enable fast searching.
+ * Each file's content is wrapped with --[fileName:start]-- and --[fileName:end]-- markers.
+ *
+ * @export
+ * @async
+ * @param {string} dir - Directory to process recursively
+ * @param {string} name - Name for the generated search file (without extension)
+ * @returns {Promise<AttemptAsync<string>>} Promise resolving to the path of the generated search file
+ * @example
+ * ```typescript
+ * const searchFile = await generateSearchFile('./src', 'codebase');
+ * if (searchFile.isOk()) {
+ *   console.log('Search file created at:', searchFile.value);
+ * }
+ * ```
+ */
 export const generateSearchFile = (dir: string, name: string) => {
 	return attemptAsync(async () => {
 		const searchDir = path.join(process.cwd(), 'private', 'searches');
@@ -183,19 +148,57 @@ export const generateSearchFile = (dir: string, name: string) => {
 	});
 };
 
+/**
+ * Represents a search result with location information
+ *
+ * @typedef {SearchResult}
+ */
 type SearchResult = {
+	/** Name of the file where the match was found */
 	filename: string;
+	/** Line number where the match occurred (0 for filename matches) */
 	line: number;
+	/** Content of the line containing the match */
 	content: string;
+	/** Array of [start, end] positions for each match in the content */
 	locations: [number, number][];
 };
 
+/**
+ * Configuration options for search operations
+ *
+ * @typedef {SearchConfig}
+ */
 type SearchConfig = {
+	/** Maximum number of results to return */
 	limit?: number;
+	/** Number of results to skip */
 	offset?: number;
+	/** Whether search should be case sensitive */
 	caseSensitive?: boolean;
 };
 
+/**
+ * Searches through a generated search file for occurrences of a term.
+ * Parses the special file markers and returns detailed match information.
+ *
+ * @export
+ * @async
+ * @param {string} searchFile - Name of the search file (without .search extension)
+ * @param {string} searchTerm - Term to search for
+ * @param {SearchConfig} [config] - Search configuration options
+ * @returns {Promise<AttemptAsync<SearchResult[]>>} Promise resolving to array of search results
+ * @example
+ * ```typescript
+ * const results = await searchFile('codebase', 'function', {
+ *   limit: 10,
+ *   caseSensitive: true
+ * });
+ * if (results.isOk()) {
+ *   console.log('Found matches:', results.value);
+ * }
+ * ```
+ */
 export const searchFile = (searchFile: string, searchTerm: string, config?: SearchConfig) => {
 	return attemptAsync(async () => {
 		const { limit, offset = 0, caseSensitive = false } = config ?? {};
@@ -293,13 +296,29 @@ export const searchFile = (searchFile: string, searchTerm: string, config?: Sear
 	});
 };
 
+/**
+ * Configuration options for HTML rendering of search results
+ *
+ * @typedef {HtmlRenderConfig}
+ */
 type HtmlRenderConfig = {
-	highlightClass?: string; // default: "highlight"
-	wrapTag?: string; // default: "span"
-	showFilename?: boolean; // default: false
-	showLineNumber?: boolean; // default: false
+	/** CSS class for highlighted text (default: "highlight") */
+	highlightClass?: string;
+	/** HTML tag to wrap highlighted text (default: "span") */
+	wrapTag?: string;
+	/** Whether to show filename in output (default: false) */
+	showFilename?: boolean;
+	/** Whether to show line number in output (default: false) */
+	showLineNumber?: boolean;
 };
 
+/**
+ * Escapes HTML special characters in a string
+ *
+ * @private
+ * @param {string} str - String to escape
+ * @returns {string} HTML-escaped string
+ */
 const escapeHtml = (str: string): string =>
 	str
 		.replace(/&/g, '&amp;')
@@ -308,6 +327,23 @@ const escapeHtml = (str: string): string =>
 		.replace(/"/g, '&quot;')
 		.replace(/'/g, '&#039;');
 
+/**
+ * Renders a search result as HTML with highlighted matches.
+ * Wraps matched terms in configurable HTML tags and optionally shows file/line information.
+ *
+ * @export
+ * @param {SearchResult} result - Search result to render
+ * @param {HtmlRenderConfig} [config={}] - Rendering configuration options
+ * @returns {string} HTML string with highlighted matches
+ * @example
+ * ```typescript
+ * const html = renderSearchResultHtml(result, {
+ *   highlightClass: 'match',
+ *   wrapTag: 'mark',
+ *   showFilename: true
+ * });
+ * ```
+ */
 export const renderSearchResultHtml = (
 	result: SearchResult,
 	config: HtmlRenderConfig = {}
@@ -351,4 +387,138 @@ export const renderSearchResultHtml = (
 	}
 
 	return output;
+};
+
+/**
+ * Parses a JSON string with comment support and validates it against a Zod schema.
+ * Uses comment-json parser to handle JSON with comments.
+ *
+ * @export
+ * @template T
+ * @param {string} json - JSON string to parse (may contain comments)
+ * @param {z.ZodType<T>} parser - Zod schema to validate the parsed data
+ * @returns {Attempt<T>} Result containing parsed and validated data
+ * @example
+ * ```typescript
+ * const userSchema = z.object({ name: z.string(), age: z.number() });
+ * const result = parseJSON(jsonString, userSchema);
+ * if (result.isOk()) {
+ *   console.log('Valid user:', result.value);
+ * }
+ * ```
+ */
+export const parseJSON = <T>(json: string, parser: z.ZodType<T>) => {
+	return attempt(() => {
+		const parsed = parse(json, null, true);
+		return parser.parse(parsed);
+	});
+};
+
+/**
+ * Synchronously reads and parses a JSON file with Zod validation.
+ * Supports JSON files with comments.
+ *
+ * @export
+ * @template T
+ * @param {string} filePath - Path to the JSON file
+ * @param {z.ZodType<T>} parser - Zod schema to validate the data
+ * @returns {Attempt<T>} Result containing parsed and validated data
+ * @example
+ * ```typescript
+ * const testJSON = openJSONSync('./test.json', z.object({ key: z.string() }));
+ * if (testJSON.isOk()) {
+ *   console.log('Configuration loaded:', testJSON.value);
+ * }
+ * ```
+ */
+export const openJSONSync = <T>(filePath: string, parser: z.ZodType<T>) => {
+	return attempt<T>(() => {
+		const raw = fs.readFileSync(filePath, 'utf-8');
+		return parseJSON(raw, parser).unwrap();
+	});
+};
+
+/**
+ * Asynchronously reads and parses a JSON file with Zod validation.
+ * Supports JSON files with comments.
+ *
+ * @export
+ * @template T
+ * @param {string} filePath - Path to the JSON file
+ * @param {z.ZodType<T>} parser - Zod schema to validate the data
+ * @returns {Promise<AttemptAsync<T>>} Promise resolving to parsed and validated data
+ * @example
+ * ```typescript
+ * const testJSON = await openJSON('./test.json', z.object({ key: z.string() }));
+ * if (testJSON.isOk()) {
+ *   console.log('Configuration loaded:', testJSON.value);
+ * }
+ * ```
+ */
+export const openJSON = <T>(filePath: string, parser: z.ZodType<T>) => {
+	return attemptAsync<T>(async () => {
+		const raw = await fs.promises.readFile(filePath, 'utf-8');
+		return parseJSON(raw, parser).unwrap();
+	});
+};
+
+/**
+ * Asynchronously reads the content of a file as a UTF-8 string.
+ * @param filepath - Path to the file to be read
+ * @returns {Promise<AttemptAsync<string>>} Promise resolving to the file content
+ * @example
+ * ```typescript
+ * const content = await openFile('./data.txt');
+ * if (content.isOk()) {
+ *   console.log('File content:', content.value);
+ * }
+ * ```
+ */
+export const openFile = (filepath: string) => {
+	return attemptAsync<string>(async () => {
+		return fs.promises.readFile(filepath, 'utf-8');
+	});
+};
+
+/**
+ * Asynchronously saves content to a file, with options for directory creation and overwrite control.
+ * @param filepath - Path to the file where content should be saved
+ * @param content - Content to be written to the file
+ * @param config - Configuration options
+ * @param config.recurse - Whether to create parent directories if they don't exist (default: true)
+ * @param config.overwrite - Whether to overwrite the file if it already exists (default: true)
+ * @returns {Promise<AttemptAsync<void>>} Promise resolving when the file is saved
+ * @example
+ * ```typescript
+ * await saveFile('./output/data.txt', 'Hello, World!', { recurse: true, overwrite: false });
+ * ```
+ */
+export const saveFile = (
+	filepath: string,
+	content: string,
+	config?: {
+		recurse?: boolean; // default true
+		overwrite?: boolean; // default true
+	}
+) => {
+	return attemptAsync<void>(async () => {
+		const { recurse = true, overwrite = true } = config ?? {};
+		if (recurse) {
+			await fs.promises.mkdir(path.dirname(filepath), { recursive: true });
+		}
+		if (!overwrite) {
+			try {
+				await fs.promises.access(filepath, fs.constants.F_OK);
+				throw new Error('File already exists and overwrite is set to false.');
+			} catch (err: unknown) {
+				const error = err as NodeJS.ErrnoException;
+				if (!error || error.code !== 'ENOENT') {
+					// Re-throw unexpected errors and the explicit "file exists" error
+					throw err;
+				}
+				// File does not exist (ENOENT), proceed
+			}
+		}
+		await fs.promises.writeFile(filepath, content, 'utf-8');
+	});
 };

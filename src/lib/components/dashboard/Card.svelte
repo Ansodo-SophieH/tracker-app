@@ -1,7 +1,26 @@
+<!--
+@component
+Dashboard card container with maximize and hide controls.
+
+**Props**
+- `body`: `Snippet` — Card body content.
+- `card`: `Dashboard.Card` — Card controller.
+- `style`?: `string` — Extra inline styles.
+
+**Example**
+```svelte
+<Card {card}>
+	{#snippet body()}
+		<p>Card content</p>
+	{/snippet}
+</Card>
+```
+-->
+
 <script lang="ts">
 	import { onMount, type Snippet } from 'svelte';
 	import { capitalize } from 'ts-utils/text';
-	import { Dashboard } from '$lib/model/dashboard';
+	import { Dashboard } from '$lib/utils/dashboard';
 	import { browser } from '$app/environment';
 
 	const CARD_HEIGHT = 300; // in pixels
@@ -15,7 +34,7 @@
 
 	let { body, card, style = '' }: Props = $props();
 
-	let height = $state(card.height * CARD_HEIGHT + (card.height - 1) * GAP);
+	let height = $derived(card.height * CARD_HEIGHT + (card.height - 1) * GAP);
 
 	let resizeTimeout: number | undefined;
 	const onResize = () => {

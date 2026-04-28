@@ -1,7 +1,6 @@
 export type Email = {
-	'forgot-password': {
-		link: string;
-		supportEmail: string;
+	'README.md': {
+		name: string;
 	};
 	test: {
 		service: string;
